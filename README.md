@@ -51,6 +51,18 @@ Here's what's known:
 | -------------------------------------- | ---------- | ------ | ---------------------- | -----
 | Cypress CYW43438 (RPi0W and RPi 3B)    | UART       | Yes    | ?                      | BlueHeron doesn't need to load the firmware for this one to work.
 | Cypress CYW43455 (RPi 3A+ and 3B+)     | UART       | No     | ?                      | Retry when #21 is fixed
+| Qualcomm WCN3680 (WCNSS, MSM8953)      | HCI socket | Yes    | WCNSS 1.5 1.2          | Kernel driver `btqcomsmd`; LE scan tested on a UniFi Cloud Key Gen2
+
+### Controllers driven by the Linux kernel
+
+A controller that the kernel already exposes as `hciN` (SMD, SDIO or USB) is
+reachable through an HCI user channel socket. The device has to be down
+(`hciconfig hci0 down`) and no `bluetoothd` may hold it:
+
+```elixir
+config :blue_heron,
+  transport: [module: BlueHeron.HCI.Transport.HCISocket, device: 0]
+```
 
 ## Upgrading from 0.4.x
 
