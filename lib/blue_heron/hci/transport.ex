@@ -288,7 +288,7 @@ defmodule BlueHeron.HCI.Transport do
         {:transport_data, :hci, packet},
         %{setup_complete: true} = state
       ) do
-    Logger.info("HCI Packet: #{inspect(packet)}")
+    Logger.debug("HCI Packet: #{inspect(packet)}")
     :ok = BlueHeron.Registry.broadcast({:HCI_EVENT_PACKET, packet})
     {:noreply, state}
   end
