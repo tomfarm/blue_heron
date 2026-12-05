@@ -121,7 +121,17 @@ defmodule BlueHeron.SMP do
 
   def handle_call({:handle, <<0x01, data::binary>>}, _from, state) do
     # Pairing Request
-    <<_io, _obb, _auth, _max_key, _idist, _rdist>> = data
+    <<io, _obb, auth, _max_key, idist, rdist>> = data
+
+    Logger.info(
+      "SMP pairing request: io=#{io} auth=#{auth} initiator keys=#{idist} responder keys=#{rdist}"
+    )
+
+    # The response may only confirm keys the initiator asked for. This module
+    # handles EncKey, IdKey and SignKey (bits 0-2); LinkKey has no meaning in
+    # LE legacy pairing.
+    idist = Bitwise.band(idist, 0x07)
+    rdist = Bitwise.band(rdist, 0x07)
 
     # TODO: Filter requests not matching parameters
     # Check max_key = 16
@@ -138,7 +148,7 @@ defmodule BlueHeron.SMP do
 
     k = <<passkey::integer-size(128)>>
     r = :crypto.strong_rand_bytes(16)
-    response = <<0x02, 0x01, 0x00, 0b00000101, 16, 0x0F, 0x0F>>
+    response = <<0x02, 0x01, 0x00, 0b00000101, 16, idist, rdist>>
 
     # Set up all pairing related information
     pairing = %{
@@ -147,7 +157,8 @@ defmodule BlueHeron.SMP do
       k: k,
       ir: nil,
       r: r,
-      confirm: nil
+      confirm: nil,
+      rdist: rdist
     }
 
     {:reply, response, %{state | pairing: pairing, authenticated: false}}
@@ -292,25 +303,34 @@ defmodule BlueHeron.SMP do
        irk::bytes-size(16)
      >>} = KeyManager.new(state.key_manager)
 
-    # generate and send LTK using "Encryption Information" ACL message
-    frame = acl(event.connection_handle, <<0x06>> <> reverse(ltk))
-    :ok = BlueHeron.HCI.Transport.buffer_acl(frame)
+    rdist = state.pairing.rdist
+    handle = event.connection_handle
 
-    # generate and send EDIV and RAND using "Central Identification" ACL message
-    frame = acl(event.connection_handle, <<0x07, ediv::little-16>> <> reverse(rand))
-    :ok = BlueHeron.HCI.Transport.buffer_acl(frame)
+    # Distribute only the keys agreed on in the pairing response.
+    if Bitwise.band(rdist, 0x01) != 0 do
+      # LTK using "Encryption Information", EDIV and RAND using "Central Identification"
+      :ok = BlueHeron.HCI.Transport.buffer_acl(acl(handle, <<0x06>> <> reverse(ltk)))
 
-    # generate and send IRK using "Identity Information" ACL message
-    frame = acl(event.connection_handle, <<0x08>> <> reverse(irk))
-    :ok = BlueHeron.HCI.Transport.buffer_acl(frame)
+      :ok =
+        BlueHeron.HCI.Transport.buffer_acl(
+          acl(handle, <<0x07, ediv::little-16>> <> reverse(rand))
+        )
+    end
 
-    # generate and send BD_ADDRESS using "Identity Address Information" ACL message
-    frame = acl(event.connection_handle, <<0x09, 0>> <> reverse(state.bd_address.binary))
-    :ok = BlueHeron.HCI.Transport.buffer_acl(frame)
+    if Bitwise.band(rdist, 0x02) != 0 do
+      # IRK using "Identity Information", BD_ADDRESS using "Identity Address Information"
+      :ok = BlueHeron.HCI.Transport.buffer_acl(acl(handle, <<0x08>> <> reverse(irk)))
 
-    # generate and send CSRK using "Signing Information" ACL message
-    frame = acl(event.connection_handle, <<0x0A>> <> reverse(csrk))
-    :ok = BlueHeron.HCI.Transport.buffer_acl(frame)
+      :ok =
+        BlueHeron.HCI.Transport.buffer_acl(
+          acl(handle, <<0x09, 0>> <> reverse(state.bd_address.binary))
+        )
+    end
+
+    if Bitwise.band(rdist, 0x04) != 0 do
+      # CSRK using "Signing Information"
+      :ok = BlueHeron.HCI.Transport.buffer_acl(acl(handle, <<0x0A>> <> reverse(csrk)))
+    end
 
     {:reply, :ok, %{state | authenticated: true}}
   end
