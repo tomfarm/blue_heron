@@ -154,6 +154,7 @@ defmodule BlueHeron.HCI.Transport do
       current_timer: nil,
       setup_complete: false,
       caller: nil,
+      pending: :queue.new(),
       setup_params: %{}
     }
 
@@ -168,6 +169,7 @@ defmodule BlueHeron.HCI.Transport do
     case module.start_link(args) do
       {:ok, pid} ->
         Logger.info("Initialized HCI Transport: #{inspect(pid)}")
+
         {:noreply, %{state | transport: pid, transport_module: module},
          {:continue, :setup_transport}}
 
@@ -208,7 +210,7 @@ defmodule BlueHeron.HCI.Transport do
       caller ->
         Logger.warning("HCI command timeout: #{inspect(state.current)}")
         _ = GenServer.reply(caller, {:error, :timeout})
-        {:noreply, %{new_state | current: nil, caller: nil}}
+        {:noreply, send_next(%{new_state | current: nil, caller: nil})}
     end
   end
 
@@ -270,13 +272,13 @@ defmodule BlueHeron.HCI.Transport do
       } = command_complete ->
         _ = GenServer.reply(caller, {:ok, command_complete})
         new_state = %{cancel_timer(state) | current: nil, caller: nil}
-        {:noreply, new_state}
+        {:noreply, send_next(new_state)}
 
       %BlueHeron.HCI.Event.CommandStatus{num_hci_command_packets: 1, opcode: ^opcode} =
           command_status ->
         _ = GenServer.reply(caller, {:ok, command_status})
         new_state = %{cancel_timer(state) | current: nil, caller: nil}
-        {:noreply, new_state}
+        {:noreply, send_next(new_state)}
 
       packet ->
         Logger.error("Unknown HCI packet during command: #{inspect(packet)}")
@@ -307,15 +309,15 @@ defmodule BlueHeron.HCI.Transport do
     {:reply, {:ok, value}, state}
   end
 
-  def handle_call(
-        {:send_hci, command},
-        from,
-        %{setup_complete: true, current: nil, caller: nil} = state
-      ) do
-    hci_bin = serialize(command)
-    :ok = state.transport_module.send_command(state.transport, hci_bin)
-    timer = Process.send_after(self(), :current_timeout, 5000)
-    {:noreply, %{state | current: command, current_timer: timer, caller: from}}
+  def handle_call({:send_hci, command}, from, %{setup_complete: true} = state) do
+    # One command is in flight at a time; the rest wait for its completion.
+    pending = :queue.in({command, from}, state.pending)
+    new_state = %{state | pending: pending}
+
+    case state do
+      %{current: nil, caller: nil} -> {:noreply, send_next(new_state)}
+      _busy -> {:noreply, new_state}
+    end
   end
 
   def handle_call(
@@ -334,6 +336,19 @@ defmodule BlueHeron.HCI.Transport do
 
   def handle_call(_call, _from, %{setup_complete: false} = state) do
     {:reply, {:error, :setup_incomplete}, state}
+  end
+
+  defp send_next(state) do
+    case :queue.out(state.pending) do
+      {{:value, {command, from}}, pending} ->
+        hci_bin = serialize(command)
+        :ok = state.transport_module.send_command(state.transport, hci_bin)
+        timer = Process.send_after(self(), :current_timeout, 5000)
+        %{state | pending: pending, current: command, current_timer: timer, caller: from}
+
+      {:empty, _pending} ->
+        state
+    end
   end
 
   defp cancel_timer(state) do
